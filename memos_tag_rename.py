@@ -10,7 +10,7 @@ PAGE = """
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Memos 批量改标签</title>
+  <title>Memos 批量标签工具</title>
   <style>
     :root {
       --bg-body: #1a1b1e;
@@ -108,14 +108,14 @@ PAGE = """
 </head>
 <body>
   <div class="container">
-    <h2>Memos 批量改标签</h2>
+    <h2>Memos 批量标签工具</h2>
     <form method="post">
       <div class="form-group">
         <label>Memos URL</label>
         <input name="base" value="{{ base or '' }}" placeholder="例如：https://memos.example.com">
       </div>
       <div class="form-group">
-        <label>访问令牌 (Access Token)</label>
+        <label>访问令牌 (Access Token，请创建临时的访问授权并在使用后移除)</label>
         <input name="token" type="password" value="{{ token or '' }}" placeholder="memos_pat_...">
       </div>
       <div class="form-group">
@@ -124,9 +124,9 @@ PAGE = """
       </div>
       <div class="form-group">
         <label>新标签（不含#）</label>
-        <input name="new" value="{{ new or '' }}" placeholder="例如：bbb">
+        <input name="new" value="{{ new or '' }}" placeholder="留空则表示直接删除该标签">
       </div>
-      <button type="submit">开始替换</button>
+      <button type="submit">开始执行</button>
     </form>
     {% if log %}
     <div class="log-box">
@@ -142,7 +142,6 @@ PAGE = """
 def detect_api_and_version(session, root):
     """探测 API 路径，并返回对应的版本标识"""
     root = root.rstrip("/")
-    # 容错：如果用户把 /api 或 /api/v1 写进了 URL，自动剔除
     for suffix in ("/api/v1", "/api"):
         if root.endswith(suffix):
             root = root[:-len(suffix)]
@@ -164,7 +163,6 @@ def detect_api_and_version(session, root):
     except requests.exceptions.RequestException:
         pass
 
-    # 如果都失败，抛出包含明确信息的异常
     raise RuntimeError(
         "无法连接或识别 API 版本。\n"
         "请检查：\n"
@@ -177,7 +175,6 @@ def list_memos_by_tag(session, api_base, api_version, tag):
     """分页获取所有含指定 tag 的 memo（适配新旧 Filter 语法）"""
     memos, token = [], None
     
-    # 根据版本选择正确的 Filter 语法
     if api_version == "new":
         filter_expr = f'"{tag}" in tags'
     else:
@@ -197,10 +194,17 @@ def list_memos_by_tag(session, api_base, api_version, tag):
             break
     return memos
 
-def replace_tag(content, old_tag, new_tag):
-    """替换内容中的 #old_tag 为 #new_tag，同时处理子标签 #old_tag/xxx"""
-    pattern = re.compile(r"#" + re.escape(old_tag) + r"(?=[/\s]|$)")
-    return pattern.sub("#" + new_tag, content)
+def process_content(content, old_tag, new_tag):
+    """根据新标签是否为空，执行替换或删除"""
+    if new_tag:
+        # 替换逻辑
+        pattern = re.compile(r"#" + re.escape(old_tag) + r"(?=[/\s]|$)")
+        return pattern.sub("#" + new_tag, content)
+    else:
+        # 删除逻辑：匹配标签及其后面的空格/制表符（不包含换行符），避免留下双空格
+        pattern = re.compile(r"#" + re.escape(old_tag) + r"(?=[/\s]|$)[ \t]*")
+        content = pattern.sub("", content)
+        return content.strip()
 
 def patch_memo_content(session, api_base, uid, new_content):
     """PATCH 更新 memo 内容，使用 updateMask=content"""
@@ -222,34 +226,34 @@ def index():
     base = request.form["base"].strip()
     token = request.form["token"].strip()
     old_tag = request.form["old"].strip().lstrip("#")
-    new_tag = request.form["new"].strip().lstrip("#")
+    new_tag = request.form["new"].strip().lstrip("#") # 允许为空
 
-    if not all([base, token, old_tag, new_tag]):
-        return render_template_string(PAGE, log="错误：请填写全部字段。")
+    # 注意：这里去掉了对新标签 new_tag 的非空校验
+    if not all([base, token, old_tag]):
+        return render_template_string(PAGE, log="错误：请填写 URL、令牌和旧标签。")
 
     log_lines = []
     try:
         with requests.Session() as s:
             s.headers["Authorization"] = f"Bearer {token}"
             
-            # 1. 自动识别版本
             api_base, api_version = detect_api_and_version(s, base)
             v_name = "新版 (v26.10+)" if api_version == "new" else "旧版 (<= v0.33)"
-            log_lines.append(f"✅ 连接成功！")
-            log_lines.append(f"🔍 识别到 API 基础路径：{api_base} ({v_name})")
+            log_lines.append(f"✅ 连接成功！识别到 API：{api_base} ({v_name})")
 
-            # 2. 查找记录
             memos = list_memos_by_tag(s, api_base, api_version, old_tag)
-            log_lines.append(f"🔍 找到 {len(memos)} 条包含 #{old_tag} 的 memo。\n")
+            
+            action_text = "替换" if new_tag else "删除"
+            target_text = f"为 #{new_tag}" if new_tag else ""
+            log_lines.append(f"🔍 找到 {len(memos)} 条包含 #{old_tag} 的 memo（准备{action_text}{target_text}）。\n")
 
             if not memos:
                 log_lines.append("没有需要处理的记录。")
             else:
-                # 3. 批量替换
                 for m in memos:
                     uid = m.get("uid") or m.get("name", "").split("/")[-1]
                     old_content = m.get("content", "")
-                    new_content = replace_tag(old_content, old_tag, new_tag)
+                    new_content = process_content(old_content, old_tag, new_tag)
                     
                     if new_content == old_content:
                         log_lines.append(f"  · [{uid}] 内容未变化，跳过")
@@ -257,7 +261,7 @@ def index():
                     
                     try:
                         patch_memo_content(s, api_base, uid, new_content)
-                        log_lines.append(f"  · [{uid}] 已更新")
+                        log_lines.append(f"  · [{uid}] 已{action_text}")
                     except requests.exceptions.HTTPError as e:
                         log_lines.append(f"  · [{uid}] 更新失败: {e}")
 
